@@ -314,7 +314,7 @@ DEFAULT_HANDOFF_APPLIES = (
     "PLESK_REVERSE_PROXY_APPLY",
     "DEPLOY_SYNC_APPLY",
 )
-MAX_LEASE_TTL_SECONDS = 4 * 60 * 60
+MAX_LEASE_TTL_SECONDS = 24 * 60 * 60
 
 
 def _lease_path(environ: dict[str, str] | None = None) -> str:
@@ -400,7 +400,7 @@ def issue_mutate_lease_file(
     environ: dict[str, str] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Write a session mutate lease file (founder handoff). Caps TTL at 4h."""
+    """Write a session mutate lease file (founder handoff). Caps TTL at 24h."""
     env = environ if environ is not None else os.environ
     path = _lease_path(env)
     if not path:
