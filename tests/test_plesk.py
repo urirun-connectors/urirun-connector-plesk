@@ -45,7 +45,14 @@ from urirun_connector_plesk import (
     urirun_bindings,
 )
 import urirun_connector_plesk.core as core
-from urirun_connector_plesk.apply_grant import CLOCK_SKEW_SECONDS, issue_apply_grant
+from urirun_connector_plesk.apply_grant import (
+    CLOCK_SKEW_SECONDS,
+    MAX_LEASE_TTL_SECONDS,
+    clear_mutate_lease_file,
+    issue_apply_grant,
+    issue_mutate_lease_file,
+    load_mutate_lease,
+)
 from urirun_connector_plesk.apply_grant_replay import reset_default_jti_replay_store
 from urirun_connector_plesk.connector_result import CONNECTOR_RESULT_SCHEMA
 from urirun_connector_plesk.dns_providers import tls_dns_preflight
@@ -3389,3 +3396,41 @@ def test_site_query_docroot_estimates_when_panel_unreachable(monkeypatch):
     assert result["fact_quality"] == "estimated"
     assert result["authority"] == "rule"
     assert result["twin_fact"]["payload"]["rule_docroot"] == "/docs.subactor.com"
+
+
+@pytest.mark.parametrize("ttl_seconds", [36000, 43200, 86400])
+def test_mutate_lease_supports_10h_to_24h_ttl(tmp_path, ttl_seconds):
+    lease_path = tmp_path / "mutate-lease.json"
+    environ = {"MUTATE_LEASE_PATH": str(lease_path)}
+    now = 1_750_000_000.0
+
+    assert MAX_LEASE_TTL_SECONDS == 24 * 60 * 60
+    issued = issue_mutate_lease_file(ttl_seconds=ttl_seconds, actor="human:founder", environ=environ, now=now)
+    assert issued["ok"] is True
+    assert issued["lease"]["ttl_seconds"] == ttl_seconds
+
+    loaded_mid = load_mutate_lease(environ=environ, now=now + ttl_seconds - 60)
+    assert loaded_mid is not None
+    assert loaded_mid["ttl_seconds"] == ttl_seconds
+
+    loaded_after = load_mutate_lease(
+        environ=environ,
+        now=now + ttl_seconds + CLOCK_SKEW_SECONDS + 1,
+    )
+    assert loaded_after is None
+
+    cleared = clear_mutate_lease_file(environ=environ)
+    assert cleared["ok"] is True
+
+
+def test_mutate_lease_caps_above_24h_and_rejects_too_short(tmp_path):
+    lease_path = tmp_path / "mutate-lease.json"
+    environ = {"MUTATE_LEASE_PATH": str(lease_path)}
+    now = 1_750_000_000.0
+
+    too_short = issue_mutate_lease_file(ttl_seconds=30, actor="human:founder", environ=environ, now=now)
+    assert too_short == {"ok": False, "error": "mutate_lease_ttl_too_short"}
+
+    capped = issue_mutate_lease_file(ttl_seconds=48 * 3600, actor="human:founder", environ=environ, now=now)
+    assert capped["ok"] is True
+    assert capped["lease"]["ttl_seconds"] == 86400
