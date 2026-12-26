@@ -13,7 +13,8 @@
     "TODO.md",
     "project/TICKETS.md",
     "project/ticket-001/README.md",
-    ".governance/manifest.json"
+    ".governance/manifest.json",
+    ".gitignore"
   ],
   "forbiddenPaths": [
     "project/ticket-*/user-*.md"
@@ -26,11 +27,11 @@
     "acceptedBaseSha": "87941e1a4a1d9f754f03e1f084c59c6a3e6ba4c7",
     "targetBranch": "main",
     "outcome": "Changes to urirun_connector_plesk can be allocated in the application workstream.",
-    "complexity": "XS",
+    "complexity": "S",
     "estimatedMinutes": 10,
     "budgets": {
       "maxAffectedComponents": 1,
-      "maxImplementationFiles": 2,
+      "maxImplementationFiles": 3,
       "maxPublicInterfaceChanges": 0,
       "maxRuntimeDependencies": 0
     },
@@ -46,7 +47,8 @@
           "name": "governance-config",
           "paths": [
             ".governance/manifest.json",
-            "project/ticket-001/README.md"
+            "project/ticket-001/README.md",
+            ".gitignore"
           ]
         }
       ],

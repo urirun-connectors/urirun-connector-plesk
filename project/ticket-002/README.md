@@ -15,6 +15,10 @@ ticket-001 was merged in PR #18 but still counted as active, which made the
 governance check fail on `main`. It is marked DONE. Its AC-04 stays open,
 because this ticket has no evidence for it.
 
+CI checks out a dependency into `_deps/`, which the governance check took for a
+change outside the ticket. `_deps/` is now ignored; the line was prepared in the
+ticket-001 worktree but never committed.
+
 `responsibilityChanges` is false: the directory had no owner, so nothing moves
 from one component to another (see the GOV-ARCHITECTURE-001 runbook, step 1).
 
