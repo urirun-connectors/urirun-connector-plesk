@@ -2,8 +2,8 @@
 
 - **ID**: ticket-001
 - **Owner**: agent:codex-mobile-20261111
-- **Status**: IN_PROGRESS
-- **Workflow state**: PUBLICATION
+- **Status**: DONE
+- **Workflow state**: DONE
 - **Created**: 2026-11-11
 
 ## Goal and scope

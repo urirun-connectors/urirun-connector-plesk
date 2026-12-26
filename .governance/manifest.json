@@ -53,7 +53,8 @@
           "lib/**",
           "packages/**",
           "test/**",
-          "tests/**"
+          "tests/**",
+          "urirun_connector_plesk/**"
         ]
       },
       "governance": {
