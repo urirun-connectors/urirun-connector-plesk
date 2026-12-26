@@ -22,3 +22,6 @@ build/
 /.subactor/cache/
 /.subactor/snapshots/
 *.egg
+
+# CI vendors the urirun dependency checkout into _deps/; it is never tracked.
+_deps/

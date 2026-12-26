@@ -1,0 +1,82 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-002",
+  "summary": "Assign the connector package to a workstream and close ticket-001",
+  "workstream": "governance",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-002/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "project/ticket-001/README.md",
+    ".governance/manifest.json",
+    ".gitignore"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "87941e1a4a1d9f754f03e1f084c59c6a3e6ba4c7",
+    "targetBranch": "main",
+    "outcome": "Changes to urirun_connector_plesk can be allocated in the application workstream.",
+    "complexity": "S",
+    "estimatedMinutes": 10,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 3,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Change connector code"
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "The package directory belongs to the application workstream, next to its tests.",
+      "components": [
+        {
+          "name": "governance-config",
+          "paths": [
+            ".governance/manifest.json",
+            "project/ticket-001/README.md",
+            ".gitignore"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the merge commit."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "./project/governance-check.sh"
+        ],
+        "evidence": "Governance passes with ticket-001 closed."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Connector tests pass."
+      }
+    ]
+  }
+}
