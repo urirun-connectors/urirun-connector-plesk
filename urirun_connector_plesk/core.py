@@ -99,6 +99,19 @@ _DEFAULT_EXCLUDE = (
     "Dockerfile", "docker-compose.yml", "README.md", ".gitignore", "*.less",
     "tree.sh", "deployment", "deployment/*", "staging-smoke", "staging-smoke/*",
 )
+# Marker used in place of a password: sign in with the SSH agent or a local key.
+_USE_SSH_AGENT = "__SSH_AGENT__"
+# Never uploaded, even when a caller passes its own exclude list: repository and
+# agent files, credentials, databases and logs. Hidden files are blocked by rule.
+_PUBLISHABLE_HIDDEN = {".htaccess", ".well-known", ".user.ini", ".nojekyll"}
+_NEVER_PUBLISH = (
+    "AGENTS.md", "CLAUDE.md", "GEMINI.md", "TODO.md", "Makefile", "koru.yaml",
+    "goal.yaml", "project.sh", "project.bat", "project.manifest.json",
+    "worktree-guard.yaml", "wellmanifest_governance.py", "plesk-publish.sh",
+    "*.log", "*.sqlite", "*.sqlite3", "*.sqlite-*", "*.db", "*.pem", "*.key", "*.lock",
+)
+# Only at the top of the source tree; an asset folder deeper down may use the name.
+_NEVER_PUBLISH_TOP_DIRS = {"cache", "project", "scripts"}
 
 
 PLESK_XML_API_PORT = 8443
@@ -374,7 +387,7 @@ def _sftp_connect(host: str, port: int, username: str, password: str, host_finge
         if wanted and wanted != fingerprint.lower():
             raise RuntimeError("plesk_sftp_host_key_mismatch")
         try:
-            if password == "__SSH_AGENT__":
+            if password == _USE_SSH_AGENT:
                 authed = False
                 for akey in paramiko.Agent().get_keys():
                     try:
@@ -460,7 +473,7 @@ def _sftp_upload_dir(
     budgets = transport_timeouts()
     op_deadline = time.monotonic() + budgets.operation
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS and not _excluded(d, patterns)]
+        dirs[:] = _publish_dirs(root, base, dirs, patterns)
         rel = os.path.relpath(root, base)
         remote_dir = remote_path if rel == "." else f"{remote_path}/{rel.replace(os.sep, '/')}"
         _sftp_mkdirs(sftp, remote_dir, made)
@@ -521,8 +534,30 @@ def _ftp_mkdirs(ftp, remote_dir: str, made: set[str]) -> None:
         made.add(path)
 
 
+def _never_published(rel_path: str) -> bool:
+    """True for paths that no publish may upload, whatever the caller excludes."""
+    parts = rel_path.split("/")
+    if any(part.startswith(".") and part not in _PUBLISHABLE_HIDDEN for part in parts):
+        return True
+    if len(parts) > 1 and parts[0] in _NEVER_PUBLISH_TOP_DIRS:
+        return True
+    return any(fnmatch.fnmatch(parts[-1], pattern) for pattern in _NEVER_PUBLISH)
+
+
+def _publish_dirs(root: str, base: str, dirs: list[str], patterns: tuple[str, ...]) -> list[str]:
+    """Subdirectories to walk, so that a skipped tree is not created remotely either."""
+    top = os.path.relpath(root, base) == "."
+    return [
+        name for name in sorted(dirs)
+        if name not in _SKIP_DIRS and not _excluded(name, patterns)
+        and not (top and name in _NEVER_PUBLISH_TOP_DIRS)
+    ]
+
+
 def _excluded(rel_path: str, patterns: tuple[str, ...]) -> bool:
     """True if rel_path matches any glob (full relative path or basename)."""
+    if _never_published(rel_path):
+        return True
     if not patterns:
         return False
     base = rel_path.rsplit("/", 1)[-1]
@@ -544,7 +579,7 @@ def _ftp_upload_dir(
     budgets = transport_timeouts()
     op_deadline = time.monotonic() + budgets.operation
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS and not _excluded(d, patterns)]
+        dirs[:] = _publish_dirs(root, base, dirs, patterns)
         rel = os.path.relpath(root, base)
         remote_dir = remote_path if rel == "." else f"{remote_path}/{rel.replace(os.sep, '/')}"
         _ftp_mkdirs(ftp, remote_dir, made)
@@ -1021,7 +1056,7 @@ def _detect_transports(host: str, *, sftp_port: int, ftp_port: int, ftp_tls: boo
                     raise
         except RuntimeError as error:
             if name == "sftp" and os.environ.get("PLESK_SFTP_SSH_AGENT") == "1":
-                username, password = os.environ.get("PLESK_SFTP_USER", "root"), "__SSH_AGENT__"
+                username, password = os.environ.get("PLESK_SFTP_USER", "root"), _USE_SSH_AGENT
             else:
                 results.append({"transport": name, "available": False, "detail": str(error)})
                 continue
@@ -3807,7 +3842,7 @@ def _plan_local_tree(source_dir: str, remote_path: str, exclude: tuple[str, ...]
     patterns = tuple(exclude) if exclude else _DEFAULT_EXCLUDE
     planned: list[dict[str, Any]] = []
     for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS and not _excluded(d, patterns)]
+        dirs[:] = _publish_dirs(root, base, dirs, patterns)
         rel_root = os.path.relpath(root, base)
         for name in sorted(files):
             if name in _SKIP_FILES:
@@ -4491,7 +4526,7 @@ def _sync_transfer(*, chosen: str, source_dir: str, remote_path: str, host: str,
                     raise
         except RuntimeError:
             if chosen == "sftp" and os.environ.get("PLESK_SFTP_SSH_AGENT") == "1":
-                username, password = os.environ.get("PLESK_SFTP_USER", "root"), "__SSH_AGENT__"
+                username, password = os.environ.get("PLESK_SFTP_USER", "root"), _USE_SSH_AGENT
             else:
                 raise
         if chosen == "sftp":
