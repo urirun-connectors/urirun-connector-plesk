@@ -1,0 +1,88 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-003",
+  "summary": "Never publish repository and runtime files",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-003/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "tests/test_publish_exclusions.py",
+    "urirun_connector_plesk/core.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "1630d86221df837550abd29aa26045d6a4631749",
+    "targetBranch": "main",
+    "outcome": "No publish uploads hidden files, repository tooling, credentials, databases or logs.",
+    "complexity": "S",
+    "estimatedMinutes": 15,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Remove files that are already on a server",
+      "Make the list configurable"
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "One shared filter decides what the plan, the SFTP upload and the FTP upload may contain.",
+      "components": [
+        {
+          "name": "publish-filter",
+          "paths": [
+            "urirun_connector_plesk/core.py",
+            "tests/test_publish_exclusions.py"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the merge commit."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_publish_exclusions.py"
+        ],
+        "evidence": "The plan and the SFTP upload keep only the publishable files."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q tests/test_publish_exclusions.py"
+        ],
+        "evidence": "The same plan results with a caller-supplied exclude list."
+      },
+      {
+        "criterion": "AC-03",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Connector tests pass."
+      }
+    ]
+  }
+}
