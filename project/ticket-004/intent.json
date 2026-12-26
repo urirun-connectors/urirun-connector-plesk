@@ -1,0 +1,80 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-004",
+  "summary": "Publish the built frontend in cache html",
+  "workstream": "application",
+  "classification": {
+    "kind": "BUG",
+    "priority": "P1",
+    "origin": "health"
+  },
+  "allowedPaths": [
+    "project/ticket-004/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "tests/test_publish_exclusions.py",
+    "urirun_connector_plesk/core.py"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "0927270d46d373bd38069acbf0da26cff637a964",
+    "targetBranch": "main",
+    "outcome": "A site that serves its built frontend from cache/html gets it published again.",
+    "complexity": "S",
+    "estimatedMinutes": 15,
+    "budgets": {
+      "maxAffectedComponents": 1,
+      "maxImplementationFiles": 2,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Publish any other cache content"
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "An allow-list names build output inside an otherwise blocked directory.",
+      "components": [
+        {
+          "name": "publish-filter",
+          "paths": [
+            "urirun_connector_plesk/core.py",
+            "tests/test_publish_exclusions.py"
+          ]
+        }
+      ],
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "responsibilityChanges": false,
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the merge commit."
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q tests/test_publish_exclusions.py"
+        ],
+        "evidence": "The plan, SFTP upload and FTP upload keep cache/html and block the rest of cache."
+      },
+      {
+        "criterion": "AC-02",
+        "commands": [
+          "python -m pytest -q"
+        ],
+        "evidence": "Connector tests pass."
+      }
+    ]
+  }
+}

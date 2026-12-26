@@ -112,6 +112,8 @@ _NEVER_PUBLISH = (
 )
 # Only at the top of the source tree; an asset folder deeper down may use the name.
 _NEVER_PUBLISH_TOP_DIRS = {"cache", "project", "scripts"}
+# Build output that a site serves from inside one of those directories.
+_PUBLISHABLE_BUILD_DIRS = ("cache/html",)
 
 
 PLESK_XML_API_PORT = 8443
@@ -540,17 +542,27 @@ def _never_published(rel_path: str) -> bool:
     if any(part.startswith(".") and part not in _PUBLISHABLE_HIDDEN for part in parts):
         return True
     if len(parts) > 1 and parts[0] in _NEVER_PUBLISH_TOP_DIRS:
-        return True
+        if not rel_path.startswith(tuple(f"{built}/" for built in _PUBLISHABLE_BUILD_DIRS)):
+            return True
     return any(fnmatch.fnmatch(parts[-1], pattern) for pattern in _NEVER_PUBLISH)
 
 
 def _publish_dirs(root: str, base: str, dirs: list[str], patterns: tuple[str, ...]) -> list[str]:
     """Subdirectories to walk, so that a skipped tree is not created remotely either."""
-    top = os.path.relpath(root, base) == "."
+    prefix = os.path.relpath(root, base).replace(os.sep, "/")
+    prefix = "" if prefix == "." else f"{prefix}/"
+
+    def blocked(name: str) -> bool:
+        rel = prefix + name
+        leads_to_build = any(
+            built.startswith(f"{rel}/") and os.path.isdir(os.path.join(base, built))
+            for built in _PUBLISHABLE_BUILD_DIRS
+        )
+        return not leads_to_build and _never_published(f"{rel}/file")
+
     return [
         name for name in sorted(dirs)
-        if name not in _SKIP_DIRS and not _excluded(name, patterns)
-        and not (top and name in _NEVER_PUBLISH_TOP_DIRS)
+        if name not in _SKIP_DIRS and not _excluded(name, patterns) and not blocked(name)
     ]
 
 
