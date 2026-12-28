@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +30,7 @@ SCHEMA = "new-project.required-checks/v1"
 JOB_LINE = re.compile(r"^  ([A-Za-z0-9][A-Za-z0-9_-]*):\s*(?:#.*)?$")
 JOB_NAME_LINE = re.compile(r"^    name:\s*(.+?)\s*$")
 TOP_LEVEL_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*:")
-REUSABLE_CALL = re.compile(r"^    (?:uses:|['\"]uses['\"]:)")
+REUSABLE_CALL = re.compile(r"^    (?:uses:|['\"]uses['\"]:)\s*(.*)$")
 IMMUTABLE_CALL = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@[0-9a-f]{40}")
 CONTRACT_PATH = Path('.github/reusable-workflows.lock.json')
 CONTRACT_SCHEMA = 'new-project.reusable-workflows/v1'
@@ -211,8 +213,8 @@ def resolved_checks_text(text: str, sources: dict[str, str], callers: list[str])
     if not unresolved:
         return names
     for key, body in literal_jobs(text):
-        calls = [scalar(line.split('uses:', 1)[1]) for line in body.splitlines()
-                 if REUSABLE_CALL.match(line)]
+        calls = [scalar(match.group(1)) for line in body.splitlines()
+                 if (match := REUSABLE_CALL.match(line))]
         if not calls:
             continue
         name = literal_name(key, body)
@@ -530,7 +532,37 @@ def inspect_declaration(root: Path, write: bool) -> dict[str, Any]:
                 json.dumps(derived, indent=2) + "\n", encoding="utf-8"
             )
             entry["written"] = True
+            entry["registryRefresh"] = refresh_direct_pr_registry_cache(root)
     return entry
+
+
+def _resolve_refresh_script(repo_root: Path) -> Path | None:
+    configured = os.environ.get("VALIDATOR_REFRESH_SCRIPT", "").strip()
+    if configured:
+        candidate = Path(configured)
+        return candidate if candidate.is_file() and not candidate.is_symlink() else None
+    for parent in (repo_root, *repo_root.parents):
+        sibling = parent / "subactor" / "validator-agent" / "scripts" / "refresh-direct-pr-registry.sh"
+        if sibling.is_file() and not sibling.is_symlink():
+            return sibling
+    on_path = shutil.which("refresh-direct-pr-registry.sh")
+    return Path(on_path) if on_path else None
+
+
+def refresh_direct_pr_registry_cache(repo_root: Path) -> dict[str, Any]:
+    """Best-effort incremental cache refresh for validator-agent direct-PR rules."""
+    script = _resolve_refresh_script(repo_root)
+    if script is None:
+        return {"refreshed": False, "reason": "script_unavailable"}
+    command = [str(script), "--repo-root", str(repo_root)]
+    cache_dir = os.environ.get("VALIDATOR_DIRECT_PR_CACHE_DIR", "").strip()
+    if cache_dir:
+        command.extend(["--cache-dir", cache_dir])
+    try:
+        proc = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
+        return {"refreshed": proc.returncode == 0, "returncode": proc.returncode}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"refreshed": False, "reason": str(exc)}
 
 
 def main(argv: list[str] | None = None) -> int:

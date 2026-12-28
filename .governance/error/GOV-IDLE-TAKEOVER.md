@@ -4,8 +4,9 @@
 
 Another agent's ticket blocks the next task, but its writer has stopped. The
 idle takeover policy (`new-project.idle-takeover/v1`) lets an autonomous agent
-continue that ticket after `coordination.idleTakeover.idleMinutes` without
-observed activity, and keeps a board of every ticket's state for the next agent.
+continue that ticket when the idle threshold is reached and the lease has
+expired. The board also shows an idle ticket whose owner still holds a valid
+lease, including while that owner waits for independent CI.
 
 ## Meaning
 
@@ -13,15 +14,70 @@ observed activity, and keeps a board of every ticket's state for the next agent.
 - `GOV-IDLE-TAKEOVER-002`: the observation or a snapshot, receipt, lease or
   board write failed.
 
+### Explicit local lease continuation
+
+Standard0.20.149 adds two explicit controller operations. Ordinary `observe`
+and `takeover` keep their existing refusal states. A timeout or a metadata
+snapshot alone never transfers ownership.
+
+`idle_takeover.py --root PRIMARY recover-reservation --request FILE --actor ID
+--session ID` accepts a closed `new-project.expired-reservation-recovery/v1`
+request with `requestId`, `workstream`, and `restoration`. The latter is the
+existing `new-project.local-ticket-restoration-request/v1` object, including
+the exact old reservation SHA-256, owner, revision/fence, metadata snapshot
+path/digest and optional exact restoration HEAD. Both input files must be
+outside checkouts. The caller supplies a fresh identity, never the old holder's
+identity. Recovery requires enabled manifest idle policy, an expired idle lease,
+no registered checkout or branch, no integrated metadata and no observable
+process in the missing path (including Linux deleted-cwd processes).
+Released and frozen/publication-owned leases refuse. This operation requires
+Linux process observation; it is not a multi-node controller.
+
+The pinned canonical `expire`/`release` transitions and a fresh claim advance
+revision and fencing. The result names the canonical worktree/branch, its new
+`writerEnvironment`, and `restorationRequest` for the existing native
+`new-ticket.sh --restore-local-request` route. It restores no source bytes,
+reserves no new number and grants neither editing nor publication. After
+restoration, run the normal work-start/governance gates before writing.
+
+`idle_takeover.py --root OWNED_CHECKOUT checkpoint-owner --request FILE --actor
+ID --session ID` accepts `new-project.owner-lease-checkpoint/v1` with
+`requestId`, `ticket`, `reservationSha256`, `leaseRevision` and `fencingToken`.
+It requires the same current live owner and canonical branch, captures its
+actual Git HEAD through a canonical heartbeat, and does not extend expiry or
+change scope/owner. Frozen, expired and released leases refuse. Use the returned
+fencing values; old tokens no longer authorize a write. This POSIX operation
+does not establish review, merge or release provenance.
+
+`idle_takeover.py --root OWNED_CHECKOUT renew-owner --request FILE --actor ID
+--session ID` (0.20.166) accepts `new-project.owner-lease-renewal/v1` with the
+same fields as a checkpoint. It is the only continuation of a timed-out lease by
+its own holder: the same actor and session, the exact lease digest, revision
+and fence (so nobody claimed it in between), the canonical branch, and an
+expiry already in the past. It works without an idle policy, which a first
+native adoption does not have on its primary checkout yet. The lease keeps its
+owner and scope, gets its original duration again (bounded to 15–480 minutes)
+and advances revision and fence. A live lease, another identity or a stale CAS
+refuses. It grants neither review nor merge authority.
+
+All continuation operations hold the existing per-lease lock, revalidate state after
+preparation, and use anchored atomic storage. Prepare/result records in
+`.subactor/receipts/lease-continuation/` bind request identity and both lease
+hashes. An interrupted final receipt can replay the same claim; it cannot
+renew a lease or apply a changed request. Retain divergent preparations for
+reconciliation rather than overwriting a current owner.
+
 ### Policy (single source: the governance manifest)
 
 ```json
 "coordination": {
-  "idleTakeover": { "enabled": true, "idleMinutes": 15, "leaseMinutes": 120 }
+  "idleTakeover": { "enabled": true, "idleMinutes": 10, "leaseMinutes": 120 }
 }
 ```
 
-The default and hub manifests carry these values; the manifest schema bounds
+The default and hub manifests carry these values. An upgrade keeps the value a
+repository already has, so an existing adopter changes `idleMinutes` in its own
+`.governance/manifest.json` through a ticket. The manifest schema bounds
 them (`idleMinutes` 5–240, `leaseMinutes` 15–480 and greater than
 `idleMinutes`). The script has no built-in threshold and no validator of its
 own: it applies the pinned `governance_check.idle_takeover_policy_valid`, so a
@@ -62,7 +118,8 @@ Anything else is `NONCANONICAL_LAYOUT` with the failing parts in
 | State | Meaning | Action |
 | --- | --- | --- |
 | `ACTIVE` | Activity within `idleMinutes` or a live process. | Assist read-only or choose other work. |
-| `IDLE_TAKEOVER_ELIGIBLE` | Idle, canonical, takeable phase (`claimed`, `editing`, `validating`, `expired`), worktree present. | `idle_takeover.py takeover`. |
+| `IDLE_LEASE_LIVE` | Idle with an unexpired lease in a takeable phase. | Keep the current owner. Use the protected owner handoff for a deliberate transfer. |
+| `IDLE_TAKEOVER_ELIGIBLE` | Idle, canonical, expired lease in a takeable phase and worktree present. | `idle_takeover.py takeover`. |
 | `IDLE_FROZEN` | Publication frozen, dispatching or approved. | Never taken over; follow the PR's validator outcome. |
 | `IDLE_INTEGRATED` | Clean worktree whose HEAD is already in the target branch. | Release the lease; nothing to continue. |
 | `IDLE_NO_WORKTREE` | Lease without a registered ticket worktree. | Reconcile; never taken over. |
