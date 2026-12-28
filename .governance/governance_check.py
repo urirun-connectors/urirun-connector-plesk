@@ -35,7 +35,7 @@ _previous_bytecode_policy = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
 try:
     try:
-        from ticket_activity import (ActivityError, delivery_landed,
+        from ticket_activity import (ActivityError, ActivityReadBatch, delivery_landed,
                                      parse_ticket_state_text as _shared_ticket_state,
                                      resolve as resolve_ticket_activity)
     except ModuleNotFoundError:
@@ -48,6 +48,7 @@ try:
         sys.modules[_activity_spec.name] = _activity_module
         _activity_spec.loader.exec_module(_activity_module)
         ActivityError = _activity_module.ActivityError
+        ActivityReadBatch = _activity_module.ActivityReadBatch
         delivery_landed = _activity_module.delivery_landed
         resolve_ticket_activity = _activity_module.resolve
         _shared_ticket_state = _activity_module.parse_ticket_state_text
@@ -83,7 +84,7 @@ POLICY_DSL_LOCK = {
         "sourceRepository": "wellmanifest/policy-dsl",
         "sourceRevision": "0ffa41efd903d3e0fc3dbf4431f2771b34c1f70e",
         "sourcePath": "tests/policy_dsl_check.py",
-        "sourceSha256": "15439706ef54953ff90a20bbd2a89c9fef2e6ef9ec7a423025d9d597c78a848c"
+        "sourceSha256": "9bc02c1805ef208a5d136c045c6a829b7394bc652208c26942dd2e31561881ac"
     },
     "installation": {
         "packageSourcePath": "scripts/policy_dsl_check.py",
@@ -107,6 +108,20 @@ SECRET_FIELD_NAME_RE = re.compile(
 )
 SAFE_SECRET_VALUES = re.compile(r"(?i)^(example|placeholder|changeme|your[_-]|\$\{|<|xxx|test)")
 GENERATED_SECRET_PLACEHOLDER_RE = re.compile(r"^__GENERATE_[A-Z0-9_]+__$")
+ENV_CONST_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]{11,}$")
+ENV_EXPRESSION_VALUE_RE = re.compile(
+    r"^(?:process\.env\.[A-Za-z_][A-Za-z0-9_]*|"
+    r"import\.meta\.env\.[A-Za-z_][A-Za-z0-9_]*|"
+    r"Deno\.env\.get\b|"
+    r"os\.environ(?:\.[A-Za-z_][A-Za-z0-9_]*)?)$"
+)
+ENV_READ_SOURCE_FRAGMENT = (
+    r"(?:\bprocess\.env\b|\bimport\.meta\.env\b|\bDeno\.env\b"
+    r"|\benvString\s*\(|\benvOptional\s*\(|\bos\.environ\b"
+    r"|\bos\.getenv\s*\(|\bgetenv\s*\(|\bstd::env::var\b)"
+)
+JS_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+JS_NAME_PATH_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)*(?![\w$/+=-])")
 LOCAL_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/](?:Users|Documents|Desktop)[\\/]|/(?:home|Users)/[^/\s]+/)")
 IMMUTABLE_IMAGE_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
 COMPOSE_IMAGE_RE = re.compile(
@@ -359,6 +374,39 @@ def safe_repo_path(root: Path, raw: str) -> Path:
     return candidate
 
 
+def checkout_content_digest(root: Path, path: Path) -> str:
+    """Digest the committed bytes of a working-tree file.
+
+    Windows checkouts (core.autocrlf or text=auto attributes) write CRLF for
+    blobs stored with LF. The managed digest contract covers committed
+    content, so the conversion is undone only when Git itself reports an LF
+    index blob and a CRLF working-tree file for exactly this path; any other
+    byte difference still changes the digest.
+    """
+    content = path.read_bytes()
+    if b"\r\n" not in content:
+        return content_digest(content)
+    try:
+        relative = path.resolve().relative_to(root.resolve()).as_posix()
+        report = git_output(root, ["ls-files", "--eol", "-z", "--", f":(literal){relative}"])
+    except (ValueError, OSError, subprocess.CalledProcessError):
+        return content_digest(content)
+    entries = [entry for entry in report.split(b"\0") if entry]
+    if len(entries) != 1 or b"\t" not in entries[0]:
+        return content_digest(content)
+    info, listed = entries[0].split(b"\t", 1)
+    if listed.decode("utf-8", "surrogateescape") != relative or info.split()[:2] != [b"i/lf", b"w/crlf"]:
+        return content_digest(content)
+    try:
+        # Git must see no change against the LF index blob, i.e. the CRLF
+        # bytes are its own checkout conversion rather than a local edit.
+        git_output(root, ["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--",
+                          f":(literal){relative}"])
+    except (OSError, subprocess.CalledProcessError):
+        return content_digest(content)
+    return content_digest(content.replace(b"\r\n", b"\n"))
+
+
 def resolve_policy_dsl_dependency(root: Path) -> tuple[Path, dict[str, Any]]:
     """Resolve and byte-verify the reviewed Policy DSL runtime without network I/O."""
     managed_lock = root / POLICY_DSL_LOCK["installation"]["lockTargetPath"]
@@ -374,7 +422,7 @@ def resolve_policy_dsl_dependency(root: Path) -> tuple[Path, dict[str, Any]]:
         raise ValueError("Policy DSL lock differs from the reviewed closed dependency record")
     if not checker_path.is_file():
         raise ValueError("Policy DSL checker is missing")
-    actual = hashlib.sha256(checker_path.read_bytes()).hexdigest()
+    actual = checkout_content_digest(root, checker_path)
     expected = POLICY_DSL_LOCK["dependency"]["sourceSha256"]
     if actual != expected:
         raise ValueError(f"Policy DSL checker digest differs: expected={expected}, actual={actual}")
@@ -992,7 +1040,7 @@ def placement_error(value: Any) -> str | None:
     if runtime_owner is not None and (not isinstance(runtime_owner, str) or runtime_owner not in PLACEMENT_HOMES):
         return "placement runtimeOwner is invalid"
     if value["home"] == "wellmanifest" and value["shape"] == "runtime_service":
-        return "runtime_service must not HOME wellmanifest; ADOPT packs from a product organization"
+        return "runtime_service must not HOME wellmanifest; HOME in a product organization and ADOPT wellmanifest packs"
     adopt = value.get("adopt")
     if adopt is not None and (
         not string_list(adopt) or not all(PLACEMENT_ADOPT.fullmatch(item) for item in adopt)
@@ -1113,7 +1161,10 @@ def standard_adoption_error(value: Any) -> str | None:
         return "delivery standardAdoption managed target paths cannot be both takeover and restoration"
     if set(transition_paths) & (set(takeover_paths) | set(restoration_paths)):
         return "delivery standardAdoption target-owned transitions cannot overlap managed target bindings"
-    if value["fromRevision"] is None and (takeover_paths or restoration_paths or transition_paths):
+    # An initial adoption may take over pre-existing targets it replaces with
+    # the managed payload (issue #631); each takeover is bound to the exact
+    # base digest. Restorations and target-owned transitions need a base lock.
+    if value["fromRevision"] is None and (restoration_paths or transition_paths):
         return "initial standard adoption cannot declare target bindings"
     return None
 
@@ -1356,7 +1407,8 @@ def git_output(root: Path, args: list[str]) -> bytes:
     ).stdout
 
 
-def changed_paths(root: Path, base: str | None, head: str, explicit: list[str]) -> list[str]:
+def changed_paths(root: Path, base: str | None, head: str, explicit: list[str],
+                  include_worktree: bool = False) -> list[str]:
     if explicit:
         normalized = sorted({path.replace("\\", "/").removeprefix("./") for path in explicit if path})
         for path in normalized:
@@ -1365,6 +1417,11 @@ def changed_paths(root: Path, base: str | None, head: str, explicit: list[str]) 
     try:
         if base:
             raw = git_output(root, ["diff", "--name-only", "-z", f"{base}...{head}"])
+            if include_worktree:
+                # A bare local run before the first commit must judge the same
+                # work its PR will carry, not an empty committed range.
+                raw += git_output(root, ["diff", "--name-only", "-z", "HEAD"])
+                raw += git_output(root, ["ls-files", "--others", "--exclude-standard", "-z"])
             paths = raw.decode("utf-8", "surrogateescape").split("\0")
         else:
             tracked = git_output(root, ["diff", "--name-only", "-z", "HEAD"])
@@ -1373,6 +1430,43 @@ def changed_paths(root: Path, base: str | None, head: str, explicit: list[str]) 
         return sorted({path for path in paths if path})
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
         raise RuntimeError("Git could not determine the changed-path set") from error
+
+
+def uncommitted_worktree_paths(root: Path) -> list[str]:
+    """Return tracked-dirty or untracked repo-relative paths excluded by committed --base...HEAD diffs."""
+    try:
+        tracked = git_output(root, ["diff", "--name-only", "-z", "HEAD"])
+        untracked = git_output(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return []
+    raw_paths = (tracked + untracked).decode("utf-8", "surrogateescape").split("\0")
+    return sorted({
+        path for path in raw_paths
+        if path and not path.startswith(".subactor/cache/")
+    })
+
+
+def warn_uncommitted_excluded_by_base(args: argparse.Namespace, root: Path) -> None:
+    """Warn on stderr when explicit --base skips staged or working-tree changes."""
+    if (
+        not args.base
+        or args.changed_file
+        or getattr(args, "include_worktree", False)
+        or args.head != "HEAD"
+        or args.actor == "ci"
+    ):
+        return
+    uncommitted = uncommitted_worktree_paths(root)
+    if not uncommitted:
+        return
+    preview = ", ".join(uncommitted[:5])
+    extra = f" (+{len(uncommitted) - 5} more)" if len(uncommitted) > 5 else ""
+    print(
+        f"governance-check: warning: --base {args.base} validates committed {args.base}...HEAD only; "
+        f"{len(uncommitted)} uncommitted path(s) were not checked ({preview}{extra}). "
+        "Run ./project/governance-check.sh without --base (or pass --changed-file) before committing.",
+        file=sys.stderr,
+    )
 
 
 def check_history_order(
@@ -1441,7 +1535,10 @@ def check_history_order(
     ticket_intent = f"{ticket_root.rstrip('/')}/{ticket_name}/{intent_path}"
     try:
         raw_blob = git_output(root, ["cat-file", "-p", f"{commit}:{ticket_intent}"])
-        json.loads(raw_blob.decode("utf-8"))
+        parsed_intent = json.loads(raw_blob.decode("utf-8"))
+        _, intent_error = validate_intent_value(parsed_intent, ticket_name)
+        if intent_error is not None:
+            raise ValueError(intent_error)
     except (subprocess.CalledProcessError, ValueError, UnicodeDecodeError):
         report.add(
             "GOV-INTENT-003",
@@ -1698,7 +1795,7 @@ def check_managed_file(root: Path, raw_path: str, expected: str, report: Report)
     except ValueError as error:
         report.add("GOV-SYNC-001", str(error), "Use repository-relative managed paths.", [raw_path])
         return
-    actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    actual = checkout_content_digest(root, path) if path.is_file() else None
     if actual != expected:
         report.add(
             "GOV-SYNC-001", f"Managed governance file digest differs: {raw_path}",
@@ -2030,6 +2127,38 @@ def active_ticket_records(
 ) -> list[TicketRecord]:
     """Return live reservations from the shared status/receipt resolver."""
     active_statuses = set(config.get("activeStatuses", ACTIVE_DEFAULT))
+    projected = [record for record in records if record.status in active_statuses]
+    if not projected:
+        return []
+    try:
+        with ActivityReadBatch(root):
+            return _resolve_active_ticket_records(root, config, projected, report)
+    except ActivityError as error:
+        # Inactivity is accepted only after the whole batch revalidates. A
+        # changed input invalidates every terminal result from this inspection.
+        _report_activity_error(root, projected[0], error, report)
+        return projected
+
+
+def _report_activity_error(
+    root: Path, record: TicketRecord, error: ActivityError, report: Report | None,
+) -> None:
+    if report is not None and not any(
+        finding.code == TICKET_ACTIVITY_ERROR for finding in report.findings
+    ):
+        report.add(
+            TICKET_ACTIVITY_ERROR,
+            f"Ticket activity could not be resolved safely: {error}",
+            "Reconcile or quarantine the clone-external registry from protected evidence; follow error/GOV-TICKET-ACTIVITY.md.",
+            [rel(root, record.directory / "README.md")],
+            {"ticket": record.directory.name, "fallback": "remain-active"},
+        )
+
+
+def _resolve_active_ticket_records(
+    root: Path, config: dict[str, Any], records: list[TicketRecord], report: Report | None,
+) -> list[TicketRecord]:
+    active_statuses = set(config.get("activeStatuses", ACTIVE_DEFAULT))
     active: list[TicketRecord] = []
     for record in records:
         if record.status not in active_statuses:
@@ -2041,16 +2170,7 @@ def active_ticket_records(
             # A broken optional cache must never fabricate terminal authority.
             # Keep the projection active and expose one stable, recoverable error.
             active.append(record)
-            if report is not None and not any(
-                finding.code == TICKET_ACTIVITY_ERROR for finding in report.findings
-            ):
-                report.add(
-                    TICKET_ACTIVITY_ERROR,
-                    f"Ticket activity could not be resolved safely: {error}",
-                    "Reconcile or quarantine the clone-external registry from protected evidence; follow error/GOV-TICKET-ACTIVITY.md.",
-                    [rel(root, record.directory / "README.md")],
-                    {"ticket": record.directory.name, "fallback": "remain-active"},
-                )
+            _report_activity_error(root, record, error, report)
             continue
         if resolution.active:
             active.append(record)
@@ -2064,6 +2184,38 @@ def repository_files(root: Path, changed: list[str]) -> list[str]:
     except (subprocess.CalledProcessError, FileNotFoundError):
         files = [rel(root, path) for path in root.rglob("*") if path.is_file() and ".git" not in path.parts]
     return sorted({*files, *changed} - {""})
+
+
+def check_unowned_repository_paths(
+    files: list[str],
+    workstreams: dict[str, Any],
+    governance_patterns: list[str],
+    report: Report,
+) -> None:
+    """Warn about repository paths no workstream owns.
+
+    In workstream mode every implementation change must be owned by the
+    ticket's workstream (GOV-WORKSTREAM-003), so a tracked path outside all
+    ownedPaths can never be changed by any ticket. Adopters inherit a default
+    map that does not know their layout; surface the gap before a ticket
+    discovers it as a hard stop.
+    """
+    owned = [
+        pattern
+        for workstream in workstreams.values() if isinstance(workstream, dict)
+        for pattern in workstream.get("ownedPaths", []) if isinstance(pattern, str)
+    ]
+    unowned = [
+        path for path in files
+        if not matches(path, governance_patterns) and not matches(path, owned)
+    ]
+    if unowned:
+        report.add(
+            "GOV-WORKSTREAM-005",
+            f"{len(unowned)} repository path(s) have no owning workstream; no ticket can change them.",
+            "Add the paths to a workstream's ownedPaths in the governance manifest through a governance ticket.",
+            unowned[:20], {"unownedCount": len(unowned)}, severity="warning",
+        )
 
 
 def valid_active_tickets(
@@ -2187,13 +2339,13 @@ def adoption_path_list_valid(paths: Any, pattern: str) -> bool:
     return (
         isinstance(paths, list)
         and bool(paths)
-        and len(paths) == len(set(paths))
         and all(
             isinstance(path, str)
             and re.fullmatch(pattern, path) is not None
             and relative_pattern(path)
             for path in paths
         )
+        and len(paths) == len(set(paths))
     )
 
 
@@ -2214,6 +2366,8 @@ def adoption_binding_registry(root: Path) -> tuple[list[str], list[str]] | None:
     try:
         registry = load_json(registry_path)
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(registry, dict):
         return None
     workflow_paths = registry.get("revisionBoundWorkflowPaths")
     target_patterns = registry.get("digestBoundTargetPatterns")
@@ -2287,6 +2441,100 @@ def add_adoption_docker_bindings(root: Path, manifest: dict[str, Any], bindings:
                 )
 
 
+WELLMAN_SCAFFOLD_PROFILES = frozenset({
+    "wellmanifest/new-project",
+    "profile:baseline",
+    "profile:domain-pack",
+    "profile:runtime-service",
+    "profile:agent-executor",
+    "profile:deployment",
+    "profile:embedded-fleet",
+    "profile:full",
+})
+WELLMAN_SCAFFOLD_VERSION_RE = re.compile(
+    r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
+)
+LEGACY_TICKET_CARRIER_KEYS = frozenset({
+    "activeStatuses",
+    "closedStatuses",
+    "directoryPattern",
+    "implementationStates",
+    "intentFile",
+    "nonActiveStatuses",
+    "requiredAgentFiles",
+    "requiredFiles",
+    "root",
+})
+
+
+def _unique_scaffold_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _is_valid_legacy_ticket_carrier(ticket: Any) -> bool:
+    return (
+        isinstance(ticket, dict)
+        and set(ticket) == LEGACY_TICKET_CARRIER_KEYS
+        and all(isinstance(ticket[key], str) for key in ("directoryPattern", "intentFile", "root"))
+        and all(
+            isinstance(ticket[key], list) and all(isinstance(item, str) for item in ticket[key])
+            for key in (
+                "activeStatuses",
+                "closedStatuses",
+                "implementationStates",
+                "nonActiveStatuses",
+                "requiredAgentFiles",
+                "requiredFiles",
+            )
+        )
+    )
+
+
+CONTAINER_FILE_RE = re.compile(
+    r"(?:Dockerfile(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]+\.Dockerfile"
+    r"|(?:docker-)?compose(?:\.[A-Za-z0-9_-]+)?\.ya?ml)"
+)
+
+
+def initial_adoption_container_paths(root: Path, base: str, manifest: dict[str, Any]) -> set[str]:
+    """Pre-existing container files a first adoption must pin (GOV-DOCKER-002).
+
+    GOV-DOCKER-002 checks every manifest-declared Dockerfile/Compose file even
+    when docker.required is false, and no ticket can own them before adoption.
+    Only root files of a closed container shape that are already committed at
+    the accepted base, with no native governance there, are bound (#715).
+    """
+    if not isinstance(base, str) or re.fullmatch(r"[a-f0-9]{40}", base) is None:
+        return set()
+    native = [".governance/manifest.lock.json", ".governance/package-manifest.json",
+              ".governance/manifest.base.json"]
+    if git_output(root, ["ls-tree", "-z", base, "--", *native]):
+        return set()
+    docker = manifest.get("docker", {})
+    if not isinstance(docker, dict):
+        return set()
+    paths: set[str] = set()
+    for field in ("dockerfiles", "composeFiles"):
+        candidates = docker.get(field, [])
+        if not isinstance(candidates, list):
+            continue
+        for name in candidates:
+            if not isinstance(name, str) or CONTAINER_FILE_RE.fullmatch(name) is None:
+                continue
+            row = git_output(root, ["ls-tree", "-z", base, "--", name])
+            if row.split(b" ", 1)[0] in {b"100644", b"100755"} and row.endswith(b"\t" + name.encode() + b"\0"):
+                paths.add(name)
+    return paths
+
+
 def initial_adoption_seed_paths(root: Path, base: str, revision: str,
                                 manifest: dict[str, Any]) -> set[str]:
     """Closed required seeds; neither existing ownership nor writer authority."""
@@ -2302,13 +2550,27 @@ def initial_adoption_seed_paths(root: Path, base: str, revision: str,
     if legacy:
         if legacy.split(b" ", 1)[0] not in {b"100644", b"100755"}:
             return set()
-        original = json.loads(git_output(root, ["show", base + ":.governance/manifest.json"]))
+        try:
+            original = json.loads(
+                git_output(root, ["show", base + ":.governance/manifest.json"]).decode("utf-8"),
+                object_pairs_hook=_unique_scaffold_pairs,
+            )
+        except (UnicodeDecodeError, ValueError):
+            return set()
         standard = original.get("standard", {}) if isinstance(original, dict) else {}
-        if (not isinstance(original, dict) or set(original) != {"schema", "standard"}
+        allowed_keys = {"schema", "standard"}
+        if (
+            isinstance(original, dict)
+            and set(original) == {"schema", "standard", "ticket"}
+            and _is_valid_legacy_ticket_carrier(original.get("ticket"))
+        ):
+            allowed_keys = {"schema", "standard", "ticket"}
+        if (not isinstance(original, dict) or set(original) != allowed_keys
                 or original.get("schema") != "wellmanifest.manifest/v1"
                 or not isinstance(standard, dict) or set(standard) != {"id", "version"}
-                or standard.get("id") != "profile:baseline"
-                or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(standard.get("version", ""))) is None):
+                or standard.get("id") not in WELLMAN_SCAFFOLD_PROFILES
+                or not isinstance(standard.get("version"), str)
+                or WELLMAN_SCAFFOLD_VERSION_RE.fullmatch(standard["version"]) is None):
             return set()
     for name in native:
         path = root / name
@@ -2319,7 +2581,7 @@ def initial_adoption_seed_paths(root: Path, base: str, revision: str,
             or lock.get("standard", {}).get("publicationStatus") != "published"):
         return set()
     base_path = safe_repo_path(root, ".governance/manifest.base.json")
-    if content_digest(base_path.read_bytes()) != lock.get("managedFiles", {}).get(
+    if checkout_content_digest(root, base_path) != lock.get("managedFiles", {}).get(
             ".governance/manifest.base.json"):
         return set()
     published = load_json(base_path)
@@ -2365,6 +2627,11 @@ def atomic_adoption_binding_paths(
                 root, delivery.get("acceptedBaseSha"), revision, manifest))
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             pass  # Incomplete seed evidence grants no cross-workstream scope.
+        try:
+            bindings.update(initial_adoption_container_paths(
+                root, delivery.get("acceptedBaseSha"), manifest))
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            pass  # Unproven container evidence grants no cross-workstream scope.
     return bindings
 
 
@@ -2528,17 +2795,33 @@ def check_scope_overlaps(
     governance_patterns: list[str],
     report: Report,
 ) -> None:
+    if len(valid_active) < 2:
+        return
+    # Match each ticket against repository paths once, rather than repeating
+    # that work for every pair. Positions retain duplicate counts and the
+    # original first-20 selection before Report canonicalizes the paths.
+    candidates = [(index, path) for index, path in enumerate(files)
+                  if not matches(path, governance_patterns)]
+    matching_positions: list[set[int]] = []
+    for record in valid_active:
+        assert record.intent is not None
+        matching_positions.append({
+            index for index, path in candidates
+            if matches(path, record.intent["allowedPaths"])
+            and not matches(path, record.intent["forbiddenPaths"])
+        })
     for index, first in enumerate(valid_active):
-        for second in valid_active[index + 1:]:
-            shared_files = ticket_shared_files(first, second, files, governance_patterns)
+        for second_index in range(index + 1, len(valid_active)):
+            second = valid_active[second_index]
+            shared_positions = matching_positions[index] & matching_positions[second_index]
             overlapping_patterns = ticket_overlapping_patterns(first, second, governance_patterns)
-            if shared_files or overlapping_patterns:
+            if shared_positions or overlapping_patterns:
                 report.add(
                     "GOV-WORKSTREAM-004",
                     f"Active ticket scopes overlap: {first.directory.name} and {second.directory.name}.",
                     "Narrow one allowedPaths declaration, serialize the work, or route the shared contract through integration.",
-                    shared_files[:20],
-                    {"tickets": [first.directory.name, second.directory.name], "overlappingPatterns": overlapping_patterns, "concretePathCount": len(shared_files)},
+                    [files[position] for position in sorted(shared_positions)[:20]],
+                    {"tickets": [first.directory.name, second.directory.name], "overlappingPatterns": overlapping_patterns, "concretePathCount": len(shared_positions)},
                 )
 
 
@@ -2615,6 +2898,7 @@ def check_coordination(
         root, manifest, config, workstreams, governance_patterns, files,
         valid_active, verified_adoption_paths, report,
     )
+    check_unowned_repository_paths(files, workstreams, governance_patterns, report)
     if coordination["rejectActiveScopeOverlap"]:
         check_scope_overlaps(valid_active, files, governance_patterns, report)
 
@@ -3017,6 +3301,128 @@ def _extract_cargo_version(content: str) -> str | None:
     return _section_aware_toml_version(content, ("package",))
 
 
+def _read_bounded_regular_utf8(path: Path, resolved_root: Path, max_bytes: int) -> str | None:
+    resolved_path = path.resolve()
+    resolved_path.relative_to(resolved_root)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return None
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def _enclosing_subpackage_version(
+    root: Path,
+    resolved_root: Path,
+    init_file: Path,
+    max_bytes: int,
+    report: Report,
+) -> tuple[str | None, str | None, bool]:
+    anc = init_file.parent
+    while anc != root:
+        for manifest_name in ("pyproject.toml", "setup.py"):
+            candidate = anc / manifest_name
+            if candidate.is_symlink():
+                rel_c = rel(root, candidate)
+                report.add(
+                    "GOV-VERSION-001",
+                    f"Symlinked nested package manifest {rel_c} is forbidden in version parity scan.",
+                    "Replace symlinked nested package manifest with a regular repository-contained file.",
+                    [rel_c],
+                )
+                return None, None, True
+            if not os.path.lexists(candidate):
+                continue
+            rel_c = rel(root, candidate)
+            try:
+                content = _read_bounded_regular_utf8(candidate, resolved_root, max_bytes)
+            except (OSError, UnicodeDecodeError, ValueError):
+                content = None
+            if content is None:
+                report.add(
+                    "GOV-VERSION-001",
+                    f"Nested package manifest {rel_c} is unreadable, non-regular, or oversized in version parity scan.",
+                    "Ensure nested package manifests are regular UTF-8 files within size bounds.",
+                    [rel_c],
+                )
+                return None, None, True
+            if manifest_name == "pyproject.toml":
+                if tomllib is not None:
+                    try:
+                        tomllib.loads(content)
+                    except Exception:
+                        report.add(
+                            "GOV-VERSION-001",
+                            f"Nested pyproject.toml {rel_c} contains invalid TOML syntax.",
+                            "Fix TOML syntax in the nested pyproject.toml.",
+                            [rel_c],
+                        )
+                        return None, None, True
+                sub_v = _extract_pyproject_version(content)
+            else:
+                sub_v = _extract_setup_py_version(content)
+            if sub_v:
+                return sub_v, rel_c, False
+        anc = anc.parent
+    return None, None, False
+
+
+_PEP440_RE = re.compile(
+    r"^\s*v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?P<pre>[-_.]?(?P<pre_l>a|b|c|rc|alpha|beta|pre|preview)[-_.]?(?P<pre_n>[0-9]+)?)?"
+    r"(?P<post>(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?"
+    r"(?P<dev>[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?\s*$",
+    re.IGNORECASE,
+)
+_PEP440_PRE = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "c": "rc", "rc": "rc", "pre": "rc", "preview": "rc"}
+
+
+def _pep440_key(value: str) -> tuple[Any, ...] | None:
+    """PEP 440 equality key: 0.1.0-dev == 0.1.0.dev0 and 1.0 == 1.0.0, without dependencies."""
+    match = _PEP440_RE.match(value)
+    if match is None:
+        return None
+    release = [int(part) for part in match.group("release").split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    pre = None
+    if match.group("pre"):
+        pre = (_PEP440_PRE[match.group("pre_l").lower()], int(match.group("pre_n") or 0))
+    post = None
+    if match.group("post"):
+        post = int(match.group("post_n1") or match.group("post_n2") or 0)
+    dev = int(match.group("dev_n") or 0) if match.group("dev") else None
+    local = None
+    if match.group("local"):
+        # Local segments compare numerically when all-digit (1.0+01 == 1.0+1), else case-insensitively.
+        local = tuple(int(part) if part.isdigit() else part
+                      for part in re.split(r"[-_.]", match.group("local").lower()))
+    return (int(match.group("epoch") or 0), tuple(release), pre, post, dev, local)
+
+
+def python_versions_equal(left: str, right: str) -> bool:
+    """Python declarations are equal when their PEP 440 forms are equal; others compare exactly."""
+    left_key, right_key = _pep440_key(left), _pep440_key(right)
+    if left_key is None or right_key is None:
+        return left == right
+    return left_key == right_key
+
+
 def check_version_parity(root: Path, manifest: dict[str, Any], report: Report) -> None:
     try:
         version_path = safe_repo_path(root, "VERSION")
@@ -3051,7 +3457,7 @@ def check_version_parity(root: Path, manifest: dict[str, Any], report: Report) -
         if pyproject_path.is_file():
             content = pyproject_path.read_text(encoding="utf-8")
             pyproject_version = _extract_pyproject_version(content)
-            if pyproject_version and pyproject_version != raw_version:
+            if pyproject_version and not python_versions_equal(pyproject_version, raw_version):
                 report.add(
                     "GOV-VERSION-001",
                     f"Declared pyproject.toml version '{pyproject_version}' does not match authoritative VERSION '{raw_version}'.",
@@ -3067,7 +3473,7 @@ def check_version_parity(root: Path, manifest: dict[str, Any], report: Report) -
         if setup_path.is_file():
             content = setup_path.read_text(encoding="utf-8")
             setup_version = _extract_setup_py_version(content)
-            if setup_version and setup_version != raw_version:
+            if setup_version and not python_versions_equal(setup_version, raw_version):
                 report.add(
                     "GOV-VERSION-001",
                     f"Declared setup.py version '{setup_version}' does not match authoritative VERSION '{raw_version}'.",
@@ -3116,16 +3522,50 @@ def check_version_parity(root: Path, manifest: dict[str, Any], report: Report) -
         "tests", "test", "build", "dist", "node_modules", "fixtures",
         "__pycache__", ".tox", ".nox", ".pytest_cache"
     }
-    for init_file in root.glob("**/__init__.py"):
+    resolved_root = root.resolve()
+    max_init_bytes = 1024 * 1024
+    for init_file in version_scan_initializers(root):
         rel_parts = init_file.relative_to(root).parts
         if any(part in skip_dirs for part in rel_parts):
             continue
+        cur = init_file
+        has_symlink = False
+        while cur != root:
+            if cur.is_symlink():
+                has_symlink = True
+                break
+            cur = cur.parent
+        if has_symlink:
+            rel_p = rel(root, init_file)
+            report.add(
+                "GOV-VERSION-001",
+                f"Symlinked Python package initializer {rel_p} is forbidden in version parity scan.",
+                "Replace symlinked __init__.py or package directory with a regular repository-contained file.",
+                [rel_p],
+            )
+            continue
         try:
-            text = init_file.read_text(encoding="utf-8")
+            text = _read_bounded_regular_utf8(init_file, resolved_root, max_init_bytes)
+            if text is None:
+                continue
             m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
             if m:
                 found_v = m.group(1).strip()
-                if found_v != raw_version:
+                sub_v, sub_source, failed = _enclosing_subpackage_version(
+                    root, resolved_root, init_file, max_init_bytes, report
+                )
+                if failed:
+                    continue
+                if sub_v is not None and sub_source is not None:
+                    if not python_versions_equal(found_v, sub_v):
+                        rel_p = rel(root, init_file)
+                        report.add(
+                            "GOV-VERSION-001",
+                            f"Static __version__ '{found_v}' in {rel_p} does not match enclosing {sub_source} version '{sub_v}'.",
+                            f"Synchronize __version__ in {rel_p} with {sub_source} or use dynamic version discovery.",
+                            [rel_p, sub_source],
+                        )
+                elif not python_versions_equal(found_v, raw_version):
                     rel_p = rel(root, init_file)
                     report.add(
                         "GOV-VERSION-001",
@@ -3133,8 +3573,27 @@ def check_version_parity(root: Path, manifest: dict[str, Any], report: Report) -
                         "Use dynamic version discovery (importlib.metadata / VERSION) or synchronize __version__ with VERSION.",
                         [rel_p, "VERSION"],
                     )
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError):
             pass
+
+
+def version_scan_initializers(root: Path) -> list[Path]:
+    """Return package initializers owned by this repository.
+
+    Local runtime directories (``.run``, virtualenvs, build caches) are not
+    repository state even when they are absent from the static skip set. Git
+    owns the ignore rules, so honor .gitignore/.git/info/exclude here; a
+    non-Git checkout keeps the previous full scan.
+    """
+    try:
+        raw = git_output(root, ["ls-files", "-co", "--exclude-standard", "-z"])
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return list(root.glob("**/__init__.py"))
+    names = raw.decode("utf-8", "surrogateescape").split("\0")
+    return [candidate for name in names
+            if name == "__init__.py" or name.endswith("/__init__.py")
+            for candidate in (root / name,)
+            if candidate.is_file()]
 
 
 def immutable_image_reference(reference: str) -> bool:
@@ -3348,6 +3807,108 @@ def find_python_secrets(tree: ast.AST) -> list[str]:
     return sorted(set(fields))
 
 
+def _is_env_derived_constant_reference(text: str, name: str) -> bool:
+    if not ENV_CONST_IDENTIFIER_RE.fullmatch(name):
+        return False
+    pattern = re.compile(
+        rf"(?m)(?:^|[\s;{{(])(?:(?:export\s+)?(?:const|let|var)\s+)?{re.escape(name)}\b"
+        rf"(?:\s*:\s*[^=\n]+)?\s*=\s*(?:\n[ \t]*)?[^\n;]*?{ENV_READ_SOURCE_FRAGMENT}"
+    )
+    return bool(pattern.search(text))
+
+
+def _js_code_only(text: str) -> str:
+    """Return the text with comments, strings, templates and regexes blanked, at equal offsets."""
+    out = list(text)
+    blocks: list[int] = []  # open braces of each `${...}` that is being read
+    index, size, previous = 0, len(text), ""
+
+    def blank(start: int, end: int) -> int:
+        for position in range(start, min(end, size)):
+            if out[position] != "\n":
+                out[position] = " "
+        return min(end, size)
+
+    def literal_end(start: int, closing: str) -> int:
+        position, in_class = start, False
+        while position < size and text[position] != "\n":
+            char = text[position]
+            if char == "\\":
+                position += 2
+                continue
+            if closing == "/" and char in "[]":
+                in_class = char == "["
+            elif char == closing and not in_class:
+                return position + 1
+            position += 1
+        return position
+
+    def template_end(start: int) -> int:
+        position = start
+        while position < size:
+            if text[position] == "\\":
+                position += 2
+            elif text[position] == "`":
+                return position + 1
+            elif text.startswith("${", position):
+                blocks.append(0)
+                return position + 2
+            else:
+                position += 1
+        return position
+
+    while index < size:
+        char = text[index]
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            index = blank(index, size if end < 0 else end)
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = blank(index, size if end < 0 else end + 2)
+            continue
+        if char in "'\"":
+            index = blank(index, literal_end(index + 1, char))
+        elif char == "`" or (char == "}" and blocks and blocks[-1] == 0):
+            if char == "}":
+                blocks.pop()
+            index = blank(index, template_end(index + 1))
+        elif char == "/" and (
+            not previous or previous in "(,=:[!&|?{};+"
+            or re.search(r"\b(?:return|typeof|case)\s*$", text[max(0, index - 12):index])
+        ):
+            index = blank(index, literal_end(index + 1, "/"))
+        else:
+            if blocks and char in "{}":
+                blocks[-1] += 1 if char == "{" else -1
+            index += 1
+        if not char.isspace():
+            previous = char
+    return "".join(out)
+
+
+def _is_js_name_reference(code: str, start: int, end: int) -> bool:
+    """True when code (not a string or comment) assigns a name that the same file declares."""
+    match = JS_NAME_PATH_RE.match(code, start)
+    if not match or match.end() < end:
+        return False
+    name = match.group(1)
+    position = code.find(name)
+    while position >= 0:
+        stop = position + len(name)
+        before = code[max(0, position - 200):position]
+        after = code[stop:stop + 200].lstrip()
+        if not code[stop:stop + 1].isalnum() and code[stop:stop + 1] not in ("_", "$"):
+            if re.search(r"(?<![\w$.])(?:const|let|var|function\*?|class|import)\s+$", before):
+                return True
+            if re.search(r"[({,]\s*(?:\.\.\.)?$", before) and after[:1] in (",", ")", "}", "="):
+                return True
+            if after.startswith("=>") and not re.search(r"[\w$.]$", before):
+                return True
+        position = code.find(name, stop)
+    return False
+
+
 def probable_secret_fields(text: str, filename: str = "") -> list[str]:
     if filename.endswith((".py", ".pyi", ".pyw")):
         try:
@@ -3355,15 +3916,23 @@ def probable_secret_fields(text: str, filename: str = "") -> list[str]:
             return find_python_secrets(tree)
         except SyntaxError:
             pass
+    js_code = _js_code_only(text) if filename.endswith(JS_SUFFIXES) else None
     fields = []
     for match in SECRET_RE.finditer(text):
         value = match.group(2)
+        is_quoted = match.start(2) > 0 and text[match.start(2) - 1] in ("'", '"')
         shell_assignment = text[match.end(2):].startswith("=")
         environment_reference = re.match(r"^[A-Z][A-Z0-9_]*=", value)
+        env_expression = not is_quoted and bool(ENV_EXPRESSION_VALUE_RE.fullmatch(value))
+        env_const_reference = not is_quoted and _is_env_derived_constant_reference(text, value)
+        js_name_reference = js_code is not None and _is_js_name_reference(js_code, match.start(2), match.end(2))
         safe_generated_placeholder = GENERATED_SECRET_PLACEHOLDER_RE.fullmatch(value)
         if (
             not shell_assignment
             and not environment_reference
+            and not env_expression
+            and not env_const_reference
+            and not js_name_reference
             and not SAFE_SECRET_VALUES.match(value)
             and not safe_generated_placeholder
         ):
@@ -3622,12 +4191,31 @@ def _is_git_ancestor(root: Path, ancestor_sha: str, descendant_sha: str) -> bool
     return result.returncode == 0
 
 
-def check_observed_delivery_bases(root, accepted_commit, observed, component_patterns, record, intent_path, report) -> None:
+def check_observed_delivery_bases(
+    root,
+    accepted_commit,
+    observed,
+    component_patterns,
+    record,
+    intent_path,
+    report,
+    *,
+    allow_landed_skip: bool = False,
+) -> None:
     checked: set[str] = set()
     for source, observed_sha in observed:
         if observed_sha in checked or observed_sha == accepted_commit:
             continue
         checked.add(observed_sha)
+        if allow_landed_skip and source != "suppliedBase" and _is_clean_target_head(root, source, "HEAD"):
+            ticket_dir, _ = _record_ticket_dir_and_prefix(root, record)
+            if ticket_dir is not None:
+                try:
+                    landed = delivery_landed(root, ticket_dir, source)
+                except Exception:
+                    landed = False
+                if landed:
+                    continue
         if not _is_git_ancestor(root, accepted_commit, observed_sha):
             report.add(
                 "GOV-BASE-001",
@@ -3664,7 +4252,7 @@ def check_observed_delivery_bases(root, accepted_commit, observed, component_pat
             report.add(
                 "GOV-BASE-002",
                 f"Target branch changes overlap components approved for {record.directory.name}.",
-                "Refresh the branch, re-run validation and obtain fresh approval for the overlapping scope.",
+                "Refresh the branch, re-run validation and obtain fresh approval for the overlapping scope. If this ticket already merged on the target branch while its README still shows an active status, configure .governance/ticket-activity.override.json with missingPolicy set to git-ancestry so CI resolves landed tickets from Git ancestry.",
                 [intent_path, *overlap],
                 {
                     "acceptedBaseSha": accepted_commit,
@@ -3715,7 +4303,10 @@ def check_delivery_base(
         )
         return
 
-    check_observed_delivery_bases(root, accepted_commit, observed, component_patterns, record, intent_path, report)
+    check_observed_delivery_bases(
+        root, accepted_commit, observed, component_patterns, record, intent_path, report,
+        allow_landed_skip=(base is None),
+    )
 
 
 def map_implementation_components(
@@ -3778,6 +4369,27 @@ def check_delivery_architecture(
     return touched_components
 
 
+def managed_delivery_paths(root: Path) -> set[str]:
+    """Paths whose content the adoption lock pins to a published revision.
+
+    An adoption upgrade replaces exactly these files; the work is mechanical and
+    externally verified by the lock digests, so it must not consume the ticket's
+    authoring budget (ticket-488).
+    """
+    for relative in (".governance/manifest.lock.json", "governance/manifest.lock.json"):
+        path = root / relative
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            lock = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        managed = lock.get("managedFiles") if isinstance(lock, dict) else None
+        if isinstance(managed, dict):
+            return set(managed)
+    return set()
+
+
 def check_actual_delivery_budget(
     policy: dict[str, Any],
     delivery: dict[str, Any],
@@ -3794,6 +4406,9 @@ def check_actual_delivery_budget(
     if migration:
         imported = set(migration["importedPaths"])
         implementation = [path for path in implementation if path not in imported]
+    pinned = managed_delivery_paths(report.root)
+    if pinned:
+        implementation = [path for path in implementation if path not in pinned]
     public_paths = [path for path in implementation if matches(path, policy["publicInterfacePaths"])]
     dependency_paths = [path for path in implementation if path in policy["dependencyManifestPaths"]]
     if (
@@ -4430,6 +5045,61 @@ def standard_adoption_records(active: list[TicketRecord]) -> list[TicketRecord]:
     ]
 
 
+def _record_ticket_dir_and_prefix(root: Path, record: Any) -> tuple[Path | None, str | None]:
+    ticket_dir = getattr(record, "directory", None)
+    if not isinstance(ticket_dir, Path):
+        return None, None
+    resolved_dir = ticket_dir if ticket_dir.is_absolute() else root / ticket_dir
+    try:
+        rel_dir = resolved_dir.resolve().relative_to(root.resolve()).as_posix().rstrip("/")
+    except ValueError:
+        rel_dir = ticket_dir.as_posix().rstrip("/") if not ticket_dir.is_absolute() else None
+    return resolved_dir, (f"{rel_dir}/" if rel_dir else None)
+
+
+def _is_clean_target_head(root: Path, target_ref: str, head: str) -> bool:
+    try:
+        target_sha = git_output(root, ["rev-parse", "--verify", f"{target_ref}^{{commit}}"]).decode().strip()
+        head_sha = git_output(root, ["rev-parse", "--verify", f"{head}^{{commit}}"]).decode().strip()
+        if not target_sha or head_sha != target_sha:
+            return False
+        return not git_output(root, ["status", "--porcelain", "--untracked-files=all"]).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return False
+
+
+def unlanded_standard_adoption_records(
+    root: Path,
+    active: list[TicketRecord],
+    changed: list[str] | None = None,
+    *,
+    require_clean_target_head: bool = False,
+    head: str = "HEAD",
+) -> list[TicketRecord]:
+    unlanded: list[TicketRecord] = []
+    for record in standard_adoption_records(active):
+        if record.intent is None:
+            continue
+        delivery = record.intent.get("delivery")
+        if not isinstance(delivery, dict):
+            continue
+        ticket_dir, prefix = _record_ticket_dir_and_prefix(root, record)
+        if changed and prefix and any(path.startswith(prefix) for path in changed):
+            unlanded.append(record)
+            continue
+        target_branch = delivery.get("targetBranch")
+        if ticket_dir is not None and isinstance(target_branch, str) and target_branch:
+            target_ref = f"refs/remotes/origin/{target_branch}"
+            if not require_clean_target_head or _is_clean_target_head(root, target_ref, head):
+                try:
+                    if delivery_landed(root, ticket_dir, target_ref):
+                        continue
+                except Exception:
+                    pass
+        unlanded.append(record)
+    return unlanded
+
+
 def load_standard_adoption_evidence(
     root: Path,
     base: str,
@@ -4468,7 +5138,7 @@ def load_standard_adoption_evidence(
     head_hashes = adoption_lock(head_lock_path.read_bytes(), adoption["toRevision"])
     base_managed = {path for path, strategy in base_strategies.items() if strategy == "managed"}
     head_managed = {path for path, strategy in head_strategies.items() if strategy == "managed"}
-    legacy_base = not base_strategies or (set(base_hashes) <= set(base_strategies))
+    legacy_base = base_package_content is None
     if (
         frozenset(base_hashes) not in {frozenset(base_strategies), frozenset(base_managed)}
         and not legacy_base
@@ -4519,11 +5189,15 @@ def verify_managed_base(raw_path, base_content, base_strategies, base_hashes, in
                 )
             consumed_takeovers.add(raw_path)
     elif base_content is not None:
-        if initial:
-            # Installing the standard does not erase target ownership.
-            # A replaced path remains an ordinary implementation change.
-            return False
         observed_digest = content_digest(base_content)
+        if initial:
+            # Installing the standard does not erase target ownership: a
+            # replaced path stays an ordinary implementation change unless the
+            # approved intent explicitly takes over exactly this base content.
+            if takeovers.get(raw_path) != observed_digest:
+                return False
+            consumed_takeovers.add(raw_path)
+            return True
         if takeovers.get(raw_path) != observed_digest:
             raise ValueError(
                 f"new managed target already existed at base without matching takeover digest: {raw_path}"
@@ -4550,7 +5224,7 @@ def verify_adoption_transitions(root, base, changed, base_strategies, head_strat
             raise ValueError(f"target-owned transition must preserve an existing file: {raw_path}")
         if content_digest(base_content) != base_digest:
             raise ValueError(f"target-owned transition base hash differs: {raw_path}")
-        if content_digest(head_path.read_bytes()) != head_digest:
+        if checkout_content_digest(root, head_path) != head_digest:
             raise ValueError(f"target-owned transition head hash differs: {raw_path}")
         exempt.add(raw_path)
 
@@ -4575,7 +5249,7 @@ def verify_changed_managed_paths(
         if head_strategies.get(raw_path) != "managed":
             continue
         head_path = safe_repo_path(root, raw_path)
-        if not head_path.is_file() or content_digest(head_path.read_bytes()) != head_hashes[raw_path]:
+        if not head_path.is_file() or checkout_content_digest(root, head_path) != head_hashes[raw_path]:
             raise ValueError(f"head managed hash differs: {raw_path}")
         base_content = git_revision_file(root, base, raw_path)
         if not verify_managed_base(
@@ -4605,8 +5279,11 @@ def atomic_standard_adoption_paths(
     changed: list[str],
     active: list[TicketRecord],
     report: Report,
+    head: str = "HEAD",
 ) -> set[str]:
-    records = standard_adoption_records(active)
+    records = unlanded_standard_adoption_records(
+        root, active, changed, require_clean_target_head=(base is None), head=head,
+    )
     if not records:
         return set()
     evidence_paths = [".governance/manifest.lock.json", ".governance/package-manifest.json"]
@@ -4702,7 +5379,7 @@ def check_change_gate(
             report.add(
                 "GOV-MATERIAL-001",
                 "Changed paths contain only ticket tracking carriers.",
-                "Add a material source, test, configuration, standard or requested documentation change; if no material delta exists, emit an external no-change receipt without a commit or pull request.",
+                "Add a material source, test, configuration, standard or requested documentation change; if no material delta exists, emit an external no-change receipt without a commit or pull request. To reconcile already-merged tickets whose README still projects active in CI without a status-only commit, configure .governance/ticket-activity.override.json with missingPolicy set to git-ancestry.",
                 changed,
                 {"trackingCarriers": governance_patterns},
             )
@@ -4865,7 +5542,8 @@ def resolve_changed_paths(
     report: Report,
 ) -> list[str]:
     try:
-        return changed_paths(root, base, args.head, args.changed_file)
+        return changed_paths(root, base, args.head, args.changed_file,
+                             include_worktree=getattr(args, "include_worktree", False))
     except (RuntimeError, ValueError) as error:
         report.add(
             "GOV-DIFF-001", str(error),
@@ -4907,27 +5585,10 @@ def resolve_validation_base(
     if supplied_base is not None:
         return supplied_base
     active = active_records if active_records is not None else active_ticket_records(root, config, records)
-    adoption_records = standard_adoption_records(active)
     # If an adoption ticket's delivery is already landed on its target branch,
     # its prose status remains active only because terminal receipts were not recorded.
     # Exclude landed adoptions so subsequent tickets do not have their validation base poisoned.
-    unlanded_adoptions = []
-    for record in adoption_records:
-        if record.intent is None:
-            continue
-        delivery = record.intent.get("delivery")
-        if not isinstance(delivery, dict):
-            continue
-        ticket_dir = getattr(record, "directory", None)
-        target_branch = delivery.get("targetBranch")
-        if ticket_dir is not None and target_branch:
-            target_ref = f"refs/remotes/origin/{target_branch}"
-            try:
-                if delivery_landed(root, ticket_dir, target_ref):
-                    continue
-            except Exception:
-                pass
-        unlanded_adoptions.append(record)
+    unlanded_adoptions = unlanded_standard_adoption_records(root, active)
     deliveries = [record.intent["delivery"] for record in unlanded_adoptions if record.intent is not None]
     if not deliveries:
         return None
@@ -4944,18 +5605,20 @@ def resolve_validation_base(
 
 
 def check_change_lease(root: Path, report: Report) -> None:
-    candidates = [
-        root / "scripts" / "change_lease_check.py",
-        root / ".governance" / "change_lease_check.py",
-    ]
-    checker = next((path for path in candidates if path.is_file()), None)
-    if checker is None:
+    # The inspected repository is data, not a source of executable validator
+    # code. Use the helper shipped with this particular validator instead.
+    checker = Path(__file__).resolve().with_name("change_lease_check.py")
+    if checker.is_symlink() or not checker.is_file():
+        report.add(
+            "GOV-CHANGE-LEASE-001", "The validator's change-lease checker is missing or not a regular file.",
+            "Restore the complete trusted new-project validator package.",
+        )
         return
     spec = importlib.util.spec_from_file_location("new_project_change_lease_check", checker)
     if spec is None or spec.loader is None:
         report.add(
             "GOV-CHANGE-LEASE-001", "Could not load the managed change-lease checker.",
-            "Restore the managed checker from the pinned new-project package.", [rel(root, checker)],
+            "Restore the managed checker from the pinned new-project package.",
         )
         return
     module = importlib.util.module_from_spec(spec)
@@ -4970,7 +5633,7 @@ def check_change_lease(root: Path, report: Report) -> None:
     except Exception as error:
         report.add(
             "GOV-CHANGE-LEASE-001", f"Change-lease validation failed closed: {error}",
-            "Repair the managed checker or lease evidence before continuing.", [rel(root, checker)],
+            "Repair the managed checker or lease evidence before continuing.",
         )
         return
     for item in findings:
@@ -5173,6 +5836,7 @@ def compute_preflight_cache_key(
         "head_sha": head_sha,
         "base_sha": base_sha,
         "dirty_digest": dirty_digest,
+        "include_worktree": bool(getattr(args, "include_worktree", False)),
         "manifest_sha": manifest_sha,
         "lock_sha": file_sha256_or_none(lock_path),
         "profiles_sha": file_sha256_or_none(profiles_path),
@@ -5311,7 +5975,7 @@ def run_governance_checks(
         if any(path.startswith(f"{rel(root, record.directory).rstrip('/')}/") for path in changed)
     ]
     adoption_paths = atomic_standard_adoption_paths(
-        root, base, changed, changed_active or active, report,
+        root, base, changed, changed_active or active, report, args.head,
     )
     timed_step(report, "load_work_classification", load_work_classification, root, report, args.work_classification)
     timed_step(report, "check_lock", check_lock, root, lock_path, manifest, report)
@@ -5411,8 +6075,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         pass
 
+    args.include_worktree = False
     if args.infer_ticket_base and args.base is None and not args.changed_file:
         args.base = infer_ticket_branch_base(root, manifest_path, args.head, report)
+        args.include_worktree = bool(args.base) and args.head == "HEAD"
+    warn_uncommitted_excluded_by_base(args, root)
 
     if cache_allowed and manifest_path and manifest_path.is_file():
         cache_key = compute_preflight_cache_key(

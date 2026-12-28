@@ -30,8 +30,8 @@ include = ["urirun_connector_plesk*"]
 urirun_connector_plesk = ["connector.manifest.json", "contracts.json", "extension_profiles.json"]
 
 [tool.wellmanifest]
-standard = "0.20.144"
-revision = "8724674cfa7eebf0c64df2db63ff528ad8dbd159"
+standard = "0.20.187"
+revision = "e7895913f0be893087defc5517ccdee5f36a7b0f"
 gate = "project/governance-check.sh"
 
 [tool.pytest.ini_options]
